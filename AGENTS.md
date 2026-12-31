@@ -1,177 +1,73 @@
 # AGENTS.md
 
-Instructions for AI coding agents working in this repo.
+Instructions for AI coding agents working in this repository.
 
 ## What This Is
 
-DEF (Dueling Experts Framework) — a CLI that orchestrates turn-based conversations between Claude Code and Codex CLIs. Sessions progress through three phases: **plan → implement → review**. A localhost HTTP server serves a React watcher UI for observation and human interjection. On completion, a draft PR is automatically created via the GitHub CLI.
+DEF (Dueling Experts Framework) is a TypeScript (ESM) CLI that orchestrates turn-based conversations between programmatic AI CLIs (Claude Code and Codex) across **plan -> implement -> review** phases. A localhost HTTP server serves a React watcher UI (`src/ui/`) for live observation and human interjection. On completion in `edit` mode, DEF pushes the worktree branch and opens a PR via `gh`.
 
-## Files That Matter
+### Important Disambiguation: "Agents" Means Programmatic Agents
 
-```
-bin/def              → CLI entrypoint (ESM shim, tsx loader)
-src/index.ts         → Arg parsing, session creation, orchestrator entry
-src/cli.ts           → CLI argument parser (--topic, --mode, --no-pr, etc.)
-src/orchestrator.ts  → Turn loop: phase-aware invoke → validate → write → repeat
-src/agent.ts         → Spawns claude/codex as child processes
-src/context.ts       → Assembles phase-aware prompts from system prompt + prior turns
-src/validation.ts    → Parses/validates YAML frontmatter from agent output
-src/session.ts       → Session CRUD, shutdown handler
-src/worktree.ts      → Git worktree lifecycle (create, remove, diff capture, commit)
-src/pr.ts            → Push branch + create draft PR via gh CLI
-src/server.ts        → HTTP server (localhost-only) serving API + React UI
-src/util.ts          → atomicWrite, killChildProcess, isProcessAlive
-src/ui/              → React frontend (Vite, TypeScript, Tailwind v4, shadcn/ui)
-```
-
-Session directories live at `.def/sessions/<uuid>/` with:
-
-- `turns/` — canonical turn files (turn-NNNN-agent.md)
-- `artifacts/` — generated outputs (decisions.md, diff-NNNN.patch, pr-body.md)
-- `runtime/` — ephemeral prompt.md and output.md
-- `logs/` — per-invocation debug logs
-- `session.json` — authoritative session state
-
-## Hard Rules
-
-### Do Not
-
-- **Do not hand-author canonical turn metadata.** The orchestrator overwrites `id`, `turn`, `from`, and `timestamp` regardless of what agents emit.
-- **Do not emit `status: error`.** Only the orchestrator writes error turns. Agents use `complete`, `needs_human`, `done`, or `decided`.
-- **Do not assume a clean git tree.** The worktree may have unrelated staged/unstaged changes. Never revert, discard, or commit changes you didn't make.
-- **Do not commit to `main`, `master`, `dev`, or `stage`.** Use feature branches.
-- **Do not bypass frontmatter security.** `gray-matter`'s JS/CoffeeScript engines are disabled. Frontmatter is written manually via `yaml.dump()`, not `matter.stringify()`, to prevent injection via embedded `---` blocks.
-
-### Do
-
-- **Use `atomicWrite()` from `src/util.ts` for session.json, turn files, and artifacts.** These are the crash-safety boundary. Other files (prompt.md, .gitignore, debug logs) use plain `writeFile`.
-- **Use conventional commits:** `feat:`, `fix:`, `chore:`, `refactor:`, `test:`, `docs:`.
-- **Add tests when adding backend logic.** Tests use the Node.js built-in test runner via tsx. Test files must be listed explicitly in `package.json` (no shell glob) for Windows compatibility.
-- **Update session state via `session.update()`**, never by writing `session.json` directly.
-- **Record durable choices in `decisions`.** Architecture choices, accepted tradeoffs, scope cuts, and protocol interpretations that later turns must preserve. These entries survive context truncation and are compiled into the final decisions log.
-- **Use `killChildProcess()` from `src/util.ts`** to kill agent child processes. It handles Windows process tree cleanup via `taskkill /T /F`.
-
-## Session Lifecycle
-
-Sessions are single-use — there is no resume or recovery mechanism. Each `def` invocation creates a new session. SIGINT marks the session as `completed` and cleans up.
-
-### Plan Phase
-
-Agents alternate turns debating a topic. When an agent believes consensus is reached, it emits `status: decided`. The other agent then either confirms (also emits `decided`) or contests (emits `complete`, returning to debate). Consensus requires both agents to agree. The plan turn count keeps ticking during contested consensus (no reset).
-
-### Implement Phase
-
-After consensus, the agent specified by `--impl` (default: `claude`) receives the plan decisions and runs with full tool access in an isolated git worktree. The agent makes changes directly (reads, writes, edits files, runs commands). After the agent finishes, the orchestrator captures a `git diff` from the worktree, commits changes to the branch, and stores the diff as `artifacts/diff-NNNN.patch` for review.
-
-### Review Phase
-
-The non-implementing agent reviews the implementation. It emits `status: decided` with a `verdict` field: `approve` to accept the changes, or `fix` to request corrections. Fix requests cycle back to the implement phase. This loops until the reviewer approves or the `--review-turns` limit (default: 6) is reached.
-
-### Automatic PR Creation
-
-After the session completes (in `edit` mode), the orchestrator checks if the branch has commits beyond the base ref. If so, it pushes the branch and creates a draft PR via `gh pr create --draft`. The PR body includes the topic, compiled decisions, commit log, and diffstat. Use `--no-pr` to skip this step.
-
-## Status Semantics
-
-### Turn Schema
-
-```yaml
----
-id: turn-0001-claude # Orchestrator-assigned
-turn: 1 # Orchestrator-assigned
-from: claude # Participant ID (claude, codex, claude-0, claude-1, human, system)
-timestamp: 2026-03-23T... # Orchestrator-assigned
-status: complete # complete | needs_human | done | decided
-phase: plan # plan | implement | review
-verdict: approve # Review phase only: approve | fix
-decisions: # Optional, array of strings
-  - "Key decision made"
----
-```
-
-### Status Rules
-
-- **`complete`** — default. Turn is done, conversation continues.
-- **`decided`** — signals the agent believes consensus is reached. Downgraded to `complete` if `turnCount < 2`. Both agents must emit `decided` to trigger the implement phase transition.
-- **`done`** — signals end of conversation. Downgraded to `complete` if `turnCount < 2`. In review phase, means the reviewer approves the implementation.
-- **`needs_human`** — pauses the session. With a UI server, waits for human input; the **same agent** resumes after the human turn. Without UI, the session exits.
-- **`error`** — orchestrator-only. Never emitted by agents.
-
-### Retry & Error Handling
-
-- **Agent invocation** gets one automatic retry on failure (timeout, non-zero exit, empty output). Retry is skipped if an end-session request is pending.
-- **Frontmatter validation** gets one retry (re-invokes the agent) on parse/validation failure.
-- After both retries fail, an `error` turn is written and the session pauses (with UI) or exits (without UI).
-
-## Worktree Isolation
-
-Each edit-mode session's implement phase runs in an isolated git worktree:
-
-- Worktree created at plan→implement transition: `.def/worktrees/<sessionId>`
-- Branch: `def/<short-id>-<slugified-topic>`
-- `session.target_repo` is swapped to the worktree path during implement/review
-- Changes are committed to the branch after each implementation turn
-- Worktree cleaned up on session completion or SIGINT; branch preserved for push/PR
-- Session fields: `worktree_path`, `branch_name`, `original_repo`, `base_ref` (all nullable)
-
-## Context Assembly
-
-- `context.ts` builds prompts with a **400K character budget** (~100K tokens).
-- Newest turns are prioritized; oldest are dropped first.
-- Only `decisions` arrays from truncated turns are preserved in a summary notice — no other content survives truncation.
-- Prompts are phase-aware: plan prompts encourage challenge, implement prompts include decisions and tool access instructions, review prompts include the git diff.
-- Two modes are supported: `edit` (default, includes implement/review phases) and `planning` (plan-only, no implementation).
-
-## Agent Invocation
-
-- **Claude plan/review:** `claude -p "instruction" --allowedTools Read Glob Grep "Bash(gh:*)" "Bash(git log *)" "Bash(git diff *)" "Bash(git show *)" "Bash(ls *)" --dangerously-skip-permissions`, prompt piped as stdin context. Read-only tool access — agents can observe files, search code, browse git history, and query GitHub, but cannot modify anything.
-- **Claude implement:** `claude -p "instruction" --allowedTools "*" --dangerously-skip-permissions`, prompt piped as stdin context, full tool access.
-- **Codex plan/review:** `codex exec --sandbox read-only --ephemeral --skip-git-repo-check -o <path>`, prompt via stdin, output read from file. Read-only sandbox — no file modifications.
-- **Codex implement:** `codex exec --full-auto --ephemeral --skip-git-repo-check -o <path>`, prompt via stdin, output read from file. Full workspace-write tool access.
-- Windows: agents spawn with `shell: true` because npm CLIs are .cmd shims. Process kill uses `taskkill /T /F` for proper tree cleanup.
-- **Three model tiers:** full (opus/gpt-5.4), mid (sonnet), fast (haiku/gpt-5.1-codex-mini). Review phase uses mid by default; consensus confirmation uses fast. `--no-fast` forces all turns to full tier.
-- **900s timeout** (plan/review/implement) → SIGTERM → 5s grace → SIGKILL.
-- **5MB output cap** — child is killed if stdout exceeds this.
-
-## UI & API
-
-The watcher UI is a React SPA. Key dependencies beyond React: `radix-ui`, `shadcn/ui`, `lucide-react`, `sonner`, `next-themes`, `clsx`, `class-variance-authority`, `tailwind-merge`.
-
-### API Endpoints (localhost-only)
-
-- `GET /api/sessions` — list all sessions with liveness info
-- `GET /api/sessions/:id/turns` — returns turns for a specific session
-- `GET /api/turns` — returns turns, session status, phase, and thinking state (owning session)
-- `GET /api/events` — trace events (JSONL)
-- `GET /api/attempts` — list invocation attempts with prompt/output artifacts
-- `POST /api/interject` — inject a human message (`{ content: string }`, 10K char limit, JSON Content-Type required)
-- `POST /api/end-session` — request graceful session end (kills running agent, stops loop)
-
-### Server Security
-
-- Binds to `127.0.0.1` only
-- Host and Origin header validation (DNS rebinding / CORS)
-- Directory traversal protection on static files
-- JSON Content-Type required on POST (CSRF defense)
+This repo IS a multi-agent orchestrator. Discussions of agents, reviewers, or tool access in this codebase always refer to the child processes spawned by `src/agent.ts` — never to the coding assistant editing this repo. Change agent capabilities in `src/agent.ts` and `src/context.ts`, never in assistant settings files.
 
 ## Commands
 
 ```sh
-npm start -- --topic "Your topic"                    # Run the CLI
-npm start -- --topic "..." --impl codex              # Use Codex for implementation
-npm start -- --topic "..." --agents claude,claude     # Self-debate
-npm start -- --topic "..." --review-turns 10         # Set review loop limit
-npm start -- --topic "..." --no-pr                   # Skip draft PR creation
-npm start -- --topic "..." --no-worktree             # Run in-place (no worktree)
-npm start -- history                                  # List past sessions
-npm start -- history --json                           # List sessions as JSON
-npm start -- show <session-id>                        # Show session details
-npm start -- explorer                                 # Standalone multi-session browser UI
-npm test                                              # Run tests (tsx)
-npm run typecheck                                     # Type-check (tsc --noEmit)
-npm run dev:ui                                        # Dev UI (hot reload)
-npm run build:ui                                      # Build UI
-cd src/ui && npm run test:e2e                         # Run Playwright e2e tests (mock mode)
-cd src/ui && npm run test:e2e:ui                      # Playwright e2e (interactive UI mode)
-npm install                                           # Full install (triggers UI build via "prepare")
+npm install                                      # Installs root + UI deps and builds UI (via prepare -> scripts/dev-setup.js)
+npm start -- --topic "Your topic"                # Run DEF (supports --mode edit|planning, --impl, --agents, --review-turns, --no-pr, --no-fast, --no-worktree)
+npm start -- history [--json]                    # List past sessions
+npm start -- show <session-id-or-prefix>         # Show session details
+npm start -- explorer                            # Standalone multi-session browser UI
+npm test                                         # Run backend tests (node:test via tsx)
+npx tsx --test src/__tests__/validate.test.ts    # Run a single backend test file
+npm run typecheck                                # Type-check backend (tsc --noEmit)
+npm run build                                    # Compile backend to dist/ (tsc -p tsconfig.build.json)
+npm run dev:ui                                   # Dev watcher UI (Vite hot reload)
+npm run dev:ui:mock                              # Dev watcher UI in mock mode
+npm run build:ui                                 # Build watcher UI to src/ui/dist/
+cd src/ui && npm run test:e2e                    # Playwright e2e tests (mock mode)
+cd src/ui && npm run test:e2e:ui                 # Playwright e2e (interactive UI)
 ```
+
+## Architecture & Key Boundaries
+
+- **Runtime & packaging:** Node.js 20+ ESM. In dev checkouts, `bin/def` checks UI staleness (auto-rebuilding `src/ui/` if needed) and runs `src/index.ts` via `tsx`; published packages run compiled `dist/index.js` (`prepublishOnly` compiles backend + UI and copies UI assets via `scripts/copy-ui-dist.js`).
+- **Minimal runtime dependencies:** Keep root runtime deps minimal — currently five: `gray-matter`, `js-yaml`, `picocolors`, `@clack/prompts`, `gradient-string`.
+- **Core modules (`src/`):** `index.ts` / `cli.ts` (CLI & subcommands), `orchestrator.ts` (phase/turn loop & internal recovery helpers), `agent.ts` (provider CLI spawning & model tiers), `context.ts` (phase-aware prompt assembly), `validation.ts` (YAML frontmatter parsing/validation), `session.ts` (session CRUD & SIGINT shutdown), `worktree.ts` (git worktree lifecycle), `pr.ts` (branch push & `gh pr create`), `server.ts` (localhost HTTP API + static UI), `registry.ts` (cross-repo discovery via `~/.def/known-repos`), `util.ts` (`atomicWrite`, `killChildProcess`).
+- **Session layout (`.def/sessions/<uuid>/`):** `session.json` (authoritative state), `turns/` (`turn-NNNN-agent.md`), `artifacts/` (`decisions.md`, `diff-NNNN.patch`, `pr-body.md`), `runtime/` (ephemeral `prompt.md` / `output.md`), and `logs/`.
+- **Reference docs:** `references/` is committed, versioned knowledge for implementing agents (e.g., `references/playwright-guide.md`). `docs/` is gitignored for local session artifacts. Ground `references/` updates in the tracked main branch with concrete repo paths and endpoints.
+- **Design context:** See [`.impeccable.md`](./.impeccable.md) for UI work (mission-control aesthetic, calm/glanceable density, content-first, semantic color only).
+- **Releases:** Automated via `release-please` (`.github/release-please-config.json`) driven by conventional commit prefixes.
+
+## Hard Rules
+
+- **Use `atomicWrite()` (`src/util.ts`)** for `session.json`, turn files, and artifacts (crash-safety boundary). Ephemeral/debug files use plain `writeFile`.
+- **Update session state via `session.update()`**, never by writing `session.json` directly.
+- **Never bypass frontmatter security:** `gray-matter`'s JS/CoffeeScript engines are disabled in `src/validation.ts`. Write frontmatter manually via `yaml.dump()`, never `matter.stringify()`, to prevent injection via embedded `---` blocks.
+- **Never hand-author canonical turn metadata or emit `status: error`:** The orchestrator overwrites `id`, `turn`, `from`, and `timestamp` and is the sole writer of `error` turns.
+- **Use `killChildProcess()` (`src/util.ts`)** to terminate agent child processes (handles Windows tree cleanup via `taskkill /T /F`).
+- **List new backend test files explicitly in `package.json`'s `test` script** (no shell globs) for Windows compatibility. Tests use `node:test` via `tsx` with no mocking framework.
+- **All DEF sessions are equal:** The session that launches the explorer is not special.
+- **Do not assume a clean git tree:** Never revert, discard, or commit unrelated changes.
+
+## Session Lifecycle & Protocol
+
+- **Single-use CLI runs:** Each `def` invocation creates a new session (there is no CLI resume command). `SIGINT` marks the session `completed`, commits uncommitted worktree changes, removes the worktree, and preserves the branch. (`orchestrator.ts` retains internal state/usage recovery helpers covered by `recovery*.test.ts`.)
+- **Plan phase:** Agents alternate debating the topic. Emitting `status: decided` signals consensus; both agents must emit `decided` to advance (a `complete` contests and continues debate without resetting turn count). `decided` and `done` are downgraded to `complete` if `turnCount < 2`.
+- **Implement phase (`edit` mode):** At plan -> implement transition, an isolated worktree is created at `.def/worktrees/<sessionId>` on branch `def/<short-id>-<slugified-topic>` (unless `--no-worktree`), and `session.target_repo` swaps to it. The `--impl` agent (default: `claude`) edits with full tool access; the orchestrator captures `artifacts/diff-NNNN.patch` and commits changes after each implement turn.
+- **Review phase:** The non-implementing agent reviews the diff and emits `status: decided` with `verdict: approve` or `verdict: fix` (or `status: done` to approve). `fix` cycles back to implement until approved or `--review-turns` (default: 6) is reached.
+- **Automatic PR creation:** On `edit`-mode completion with commits beyond `base_ref`, `src/pr.ts` pushes the branch and opens a PR via `gh pr create` (unless `--no-pr`).
+- **Human pause & retries:** `needs_human` pauses for UI interjection (same agent resumes) or exits headless. Agent invocation and frontmatter validation each get one automatic retry (skipped if end-session is pending) before writing an `error` turn.
+- **Context budget:** `src/context.ts` enforces a 400K-character budget (~100K tokens), keeping newest turns first; only `decisions` arrays survive truncation. Review diffs are capped at 50K characters.
+
+## Agent Invocation (`src/agent.ts`)
+
+- **Claude:** Plan/review uses `-p ... --allowedTools Read Glob Grep "Bash(gh:*)" "Bash(git log *)" "Bash(git diff *)" "Bash(git show *)" "Bash(ls *)" --dangerously-skip-permissions` (read-only). Implement uses `--allowedTools "*"`. Prompt piped via stdin.
+- **Codex:** Plan/review uses `codex exec --sandbox read-only --ephemeral --skip-git-repo-check -o <path>`. Implement uses `--full-auto`. Prompt via stdin, output read from `-o` file.
+- **Tiers & limits:** Full (`opus` / `gpt-5.4`), mid (`sonnet`), fast (`haiku` / `gpt-5.1-codex-mini`). `--no-fast` forces full tier. 900s timeout (SIGTERM -> 5s -> SIGKILL), 5MB stdout cap, `shell: true` on Windows for `.cmd` shims.
+
+## Localhost API & Security (`src/server.ts`)
+
+Endpoints: `GET /api/sessions`, `GET /api/sessions/:id/turns`, `GET /api/turns`, `GET /api/events`, `GET /api/attempts`, `POST /api/interject` (10K char limit), `POST /api/end-session`.
+
+Server binds strictly to `127.0.0.1`, validates `Host` and `Origin` headers (DNS rebinding / CORS defense), guards static files against directory traversal, and requires JSON `Content-Type` on `POST` (CSRF defense).
